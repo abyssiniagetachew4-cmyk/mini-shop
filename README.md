@@ -141,6 +141,14 @@ This sends the same signed event twice. Both deliveries return `duplicate: true`
 - A user cannot see another user's orders
 - A non-admin cannot open `/admin` or `/api/admin/stats`
 
+## Screenshots
+
+![Catalog](screenshots/01-catalog.png)
+![Stripe checkout](screenshots/02-checkout.png)
+![Payment confirmed](screenshots/03-payment-confirmed.png)
+![Order history](screenshots/04-orders.png)
+![Admin dashboard](screenshots/05-admin.png)
+
 ## Incomplete features and limitations
 
 - No automated test suite yet (scenarios above were tested manually)
