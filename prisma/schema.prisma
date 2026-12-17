@@ -42,11 +42,14 @@ model Product {
   description String
   imageUrl    String
   priceCents  Int
+  stock       Int         @default(50)
+  category    String      @default("General")
   active      Boolean     @default(true)
   createdAt   DateTime    @default(now())
   orderItems  OrderItem[]
 
   @@index([name])
+  @@index([category])
 }
 
 model Order {
@@ -58,6 +61,7 @@ model Order {
   currency        String      @default("usd")
   stripeSessionId String?     @unique
   paidAt          DateTime?
+  stockReleased   Boolean     @default(false) // true once reserved stock was given back
   createdAt       DateTime    @default(now())
   updatedAt       DateTime    @updatedAt
   items           OrderItem[]

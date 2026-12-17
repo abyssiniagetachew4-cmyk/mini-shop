@@ -15,6 +15,7 @@ export type CartItem = {
   priceCents: number;
   imageUrl: string;
   quantity: number;
+  stock: number; // max the customer can buy (from the catalog)
 };
 
 type NewItem = Omit<CartItem, "quantity">;
@@ -34,6 +35,39 @@ const CartContext = createContext<CartContextValue | null>(null);
 const STORAGE_KEY = "mini-shop-cart";
 const MAX_QTY = 99;
 
+function limitOf(stock: number) {
+  return Math.max(0, Math.min(MAX_QTY, stock));
+}
+
+// accepts carts saved by older versions (no stock field) and drops bad data
+function normalize(raw: unknown): CartItem[] {
+  if (!Array.isArray(raw)) return [];
+  const result: CartItem[] = [];
+  for (const r of raw) {
+    if (
+      !r ||
+      typeof r.productId !== "string" ||
+      typeof r.name !== "string" ||
+      typeof r.priceCents !== "number" ||
+      typeof r.quantity !== "number"
+    ) {
+      continue;
+    }
+    const stock = typeof r.stock === "number" ? r.stock : MAX_QTY;
+    const quantity = Math.min(limitOf(stock), Math.floor(r.quantity));
+    if (quantity < 1) continue;
+    result.push({
+      productId: r.productId,
+      name: r.name,
+      priceCents: r.priceCents,
+      imageUrl: typeof r.imageUrl === "string" ? r.imageUrl : "",
+      quantity,
+      stock,
+    });
+  }
+  return result;
+}
+
 export function CartProvider({ children }: { children: React.ReactNode }) {
   const [items, setItems] = useState<CartItem[]>([]);
   const [ready, setReady] = useState(false);
@@ -42,10 +76,7 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) setItems(parsed);
-      }
+      if (raw) setItems(normalize(JSON.parse(raw)));
     } catch {
       // ignore corrupted storage
     }
@@ -63,16 +94,22 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
   }, [items, ready]);
 
   const add = useCallback((item: NewItem, quantity = 1) => {
+    const max = limitOf(item.stock);
+    if (max < 1) return; // sold out
     setItems((prev) => {
       const existing = prev.find((i) => i.productId === item.productId);
       if (existing) {
         return prev.map((i) =>
           i.productId === item.productId
-            ? { ...i, quantity: Math.min(MAX_QTY, i.quantity + quantity) }
+            ? {
+                ...i,
+                stock: item.stock, // refresh with the latest stock
+                quantity: Math.min(max, i.quantity + quantity),
+              }
             : i,
         );
       }
-      return [...prev, { ...item, quantity: Math.min(MAX_QTY, quantity) }];
+      return [...prev, { ...item, quantity: Math.min(max, quantity) }];
     });
   }, []);
 
@@ -82,7 +119,7 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
         ? prev.filter((i) => i.productId !== productId)
         : prev.map((i) =>
             i.productId === productId
-              ? { ...i, quantity: Math.min(MAX_QTY, quantity) }
+              ? { ...i, quantity: Math.min(limitOf(i.stock), quantity) }
               : i,
           ),
     );

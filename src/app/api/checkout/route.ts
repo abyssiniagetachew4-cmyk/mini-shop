@@ -4,6 +4,7 @@ import { prisma } from "@/lib/prisma";
 import { requireUser } from "@/lib/auth";
 import { getStripe } from "@/lib/stripe";
 import { ApiError, handleError, readJson } from "@/lib/http";
+import { releaseStock } from "@/lib/stock";
 
 const checkoutSchema = z.object({
   items: z
@@ -16,6 +17,9 @@ const checkoutSchema = z.object({
     .min(1, "Cart is empty")
     .max(50),
 });
+
+// Stripe requires a Checkout Session to live at least 30 minutes
+const SESSION_MINUTES = 31;
 
 export async function POST(req: Request) {
   try {
@@ -40,27 +44,65 @@ export async function POST(req: Request) {
       product: p,
       quantity: merged.get(p.id)!,
     }));
+
+    // friendly stock check first (the real, race-free check is in the transaction below)
+    for (const l of lines) {
+      if (l.product.stock <= 0) {
+        throw new ApiError(409, `"${l.product.name}" is out of stock`);
+      }
+      if (l.product.stock < l.quantity) {
+        throw new ApiError(
+          409,
+          `Only ${l.product.stock} of "${l.product.name}" left. Please lower the quantity.`,
+        );
+      }
+    }
+
     const totalCents = lines.reduce(
       (sum, l) => sum + l.product.priceCents * l.quantity,
       0,
     );
 
-    // 1. create the order as PENDING (never PAID here)
-    const order = await prisma.order.create({
-      data: {
-        userId: user.id,
-        totalCents,
-        status: "PENDING",
-        items: {
-          create: lines.map((l) => ({
-            productId: l.product.id,
-            name: l.product.name,
-            unitPriceCents: l.product.priceCents,
-            quantity: l.quantity,
-          })),
-        },
+    // 1. reserve the stock AND create the PENDING order in one transaction.
+    //    The "stock >= quantity" condition makes the decrement atomic, so two
+    //    customers can never both take the last item. If anything fails, everything rolls back.
+    const order = await prisma.$transaction(
+      async (tx) => {
+        for (const l of lines) {
+          const reserved = await tx.product.updateMany({
+            where: {
+              id: l.product.id,
+              active: true,
+              stock: { gte: l.quantity },
+            },
+            data: { stock: { decrement: l.quantity } },
+          });
+          if (reserved.count === 0) {
+            throw new ApiError(
+              409,
+              `"${l.product.name}" just sold out or has less stock than you asked for. Please review your cart.`,
+            );
+          }
+        }
+
+        return tx.order.create({
+          data: {
+            userId: user.id,
+            totalCents,
+            status: "PENDING",
+            items: {
+              create: lines.map((l) => ({
+                productId: l.product.id,
+                name: l.product.name,
+                unitPriceCents: l.product.priceCents,
+                quantity: l.quantity,
+              })),
+            },
+          },
+        });
       },
-    });
+      { maxWait: 10_000, timeout: 15_000 },
+    );
 
     // 2. create the Stripe Checkout Session
     const appUrl = process.env.APP_URL ?? "http://localhost:3000";
@@ -72,6 +114,7 @@ export async function POST(req: Request) {
         client_reference_id: order.id,
         metadata: { orderId: order.id },
         payment_intent_data: { metadata: { orderId: order.id } },
+        expires_at: Math.floor(Date.now() / 1000) + SESSION_MINUTES * 60,
         line_items: lines.map((l) => ({
           quantity: l.quantity,
           price_data: {
@@ -84,10 +127,13 @@ export async function POST(req: Request) {
         cancel_url: `${appUrl}/checkout/cancel?order_id=${order.id}`,
       });
     } catch (e) {
-      // Stripe failed: don't leave a dangling pending order
-      await prisma.order.update({
-        where: { id: order.id },
-        data: { status: "FAILED" },
+      // Stripe failed: mark the order FAILED and give the reserved stock back
+      await prisma.$transaction(async (tx) => {
+        await tx.order.update({
+          where: { id: order.id },
+          data: { status: "FAILED" },
+        });
+        await releaseStock(tx, order.id);
       });
       console.error("Stripe session creation failed", e);
       throw new ApiError(502, "Payment provider error, please try again");
